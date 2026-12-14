@@ -11,81 +11,148 @@ from flask_cors import CORS
 app = Flask(__name__)
 CORS(app)
 
-PROVIDER_URL = "https://api.gameskinbo.com"
-PROVIDER_NAME = "GamesKinbo Free Fire Info API"
+GAMESKINBO_URL = "https://api.gameskinbo.com"
+GAMESKINBO_NAME = "GamesKinbo"
 SUPPORTED_REGIONS = {
-    "BD", "IND", "BR", "US", "SAC", "NA", "TH", "ID", "SG", "PK"
+    "BD", "IND", "BR", "US", "SAC", "NA", "TH", "ID", "SG", "PK",
+    "RU", "VN", "TW", "ME", "CIS"
 }
+FAILOVER_HTTP_CODES = {401, 403, 429, 500, 502, 503, 504}
 
 
-def provider_request(path, params=None):
-    api_key = os.environ.get("GAMESKINBO_API_KEY", "").strip()
-    if not api_key:
-        return None, "GamesKinbo API key is not configured on the server.", 503
-
-    query = "?" + urlencode(params) if params else ""
-    req = Request(
-        PROVIDER_URL + path + query,
-        headers={
-            "Accept": "application/json",
-            "x-api-key": api_key,
-            "User-Agent": "FreeFireUIDChecker/3.0"
-        }
-    )
-
+def decode_body(raw):
     try:
-        with urlopen(req, timeout=30) as response:
-            body = response.read().decode("utf-8")
-            return json.loads(body), None, 200
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return {"message": (raw or "Provider returned an empty response.")[:500]}
+
+
+def should_failover(status, payload):
+    if status in FAILOVER_HTTP_CODES:
+        return True
+    if status == 402:
+        message = json.dumps(payload, ensure_ascii=False).lower()
+        return not any(word in message for word in ("invalid uid", "player not found", "uid not found"))
+    if status == 404:
+        message = json.dumps(payload, ensure_ascii=False).lower()
+        return not any(word in message for word in ("player not found", "uid not found", "no player"))
+    return False
+
+
+def request_json(url, headers):
+    req = Request(url, headers=headers)
+    try:
+        with urlopen(req, timeout=25) as response:
+            return decode_body(response.read().decode("utf-8")), None, response.status
     except HTTPError as error:
         raw = error.read().decode("utf-8", errors="replace")
-        try:
-            details = json.loads(raw)
-        except ValueError:
-            details = {"message": raw[:500] or "Provider returned a non-JSON error."}
-        if error.code == 401:
-            message = "GamesKinbo rejected the API key. Check or replace the key."
-        elif error.code == 429:
-            message = details.get("error") or "GamesKinbo request limit reached."
-        elif error.code == 402:
-            message = details.get("error") or "Invalid UID or provider-side lookup error."
-        else:
-            message = details.get("error") or details.get("message") or "GamesKinbo provider error."
-        status = 429 if error.code == 429 else (400 if error.code == 402 else (401 if error.code == 401 else 502))
-        return details, message, status
-    except (URLError, TimeoutError):
-        return None, "GamesKinbo provider is temporarily unreachable.", 502
-    except (ValueError, UnicodeDecodeError):
-        return None, "GamesKinbo returned invalid JSON.", 502
+        return decode_body(raw), str(error.code), error.code
+    except (URLError, TimeoutError, OSError) as error:
+        return {"message": str(error)[:300]}, "network_error", 503
+    except (UnicodeDecodeError, ValueError) as error:
+        return {"message": str(error)[:300]}, "invalid_response", 502
 
 
-def validate_uid(uid):
-    return bool(re.fullmatch(r"\d{5,15}", uid or ""))
+def gameskinbo_lookup(uid, region):
+    key = os.environ.get("GAMESKINBO_API_KEY", "").strip()
+    if not key:
+        return None, {"message": "GamesKinbo API key is not configured."}, 503
+    query = urlencode({"uid": uid, "region": region})
+    payload, error, status = request_json(
+        GAMESKINBO_URL + "/ff-info/get?" + query,
+        {
+            "Accept": "application/json",
+            "x-api-key": key,
+            "User-Agent": "FreeFireUIDChecker/3.1"
+        }
+    )
+    return (payload if error is None else None), payload, status
 
 
-def error_response(uid, region, message, status, provider_response=None):
-    result = {
-        "success": False,
-        "uid": uid,
-        "region": region,
-        "message": message
-    }
-    if provider_response is not None:
-        result["provider_response"] = provider_response
-    return jsonify(result), status
+def load_fallback_providers():
+    raw = os.environ.get("FALLBACK_PROVIDERS_JSON", "[]")
+    try:
+        items = json.loads(raw)
+        return items if isinstance(items, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def generic_provider_lookup(provider, uid, region):
+    name = str(provider.get("name") or "Fallback provider")
+    base_url = str(provider.get("base_url") or "").rstrip("/")
+    path = str(provider.get("path") or "")
+    key_env = str(provider.get("key_env") or "")
+    key = os.environ.get(key_env, "").strip() if key_env else ""
+    if not base_url or not path.startswith("/"):
+        return None, {"message": name + " has incomplete URL/path configuration."}, 503
+    if key_env and not key:
+        return None, {"message": name + " API key is not configured."}, 503
+
+    uid_param = str(provider.get("uid_param") or "uid")
+    region_param = str(provider.get("region_param") or "region")
+    params = {uid_param: uid}
+    if region_param:
+        params[region_param] = region
+    extra_params = provider.get("extra_params") or {}
+    if isinstance(extra_params, dict):
+        params.update({str(k): str(v) for k, v in extra_params.items()})
+    headers = {"Accept": "application/json", "User-Agent": "FreeFireUIDChecker/3.1"}
+    auth_header = str(provider.get("auth_header") or "x-api-key")
+    auth_prefix = str(provider.get("auth_prefix") or "")
+    if key:
+        headers[auth_header] = auth_prefix + key
+    payload, error, status = request_json(base_url + path + "?" + urlencode(params), headers)
+    return (payload if error is None else None), payload, status
 
 
 def get_player(uid, region):
-    return provider_request("/ff-info/get", {"uid": uid, "region": region})
+    attempts = []
+    providers = [{
+        "name": GAMESKINBO_NAME,
+        "lookup": lambda: gameskinbo_lookup(uid, region)
+    }]
+    for item in load_fallback_providers():
+        if isinstance(item, dict) and item.get("enabled", True):
+            providers.append({
+                "name": str(item.get("name") or "Fallback provider"),
+                "lookup": lambda item=item: generic_provider_lookup(item, uid, region)
+            })
+
+    for provider in providers:
+        name = provider["name"]
+        data, details, status = provider["lookup"]()
+        if data is not None:
+            return data, name, attempts
+        attempts.append({
+            "provider": name,
+            "status": status,
+            "message": details.get("message") or details.get("error") or "Provider request failed."
+        })
+        if not should_failover(status, details):
+            return None, None, attempts
+
+    return None, None, attempts
+
+
+def valid_uid(uid):
+    return bool(re.fullmatch(r"\d{5,15}", uid or ""))
+
+
+def error_response(uid, region, message, attempts=None, status=502):
+    result = {"success": False, "uid": uid, "region": region, "message": message}
+    if attempts:
+        result["provider_attempts"] = attempts
+    return jsonify(result), status
 
 
 @app.route("/", methods=["GET"])
 def home():
     return jsonify({
         "name": "FREE FIRE UID CHECKER API",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "status": "online",
-        "provider": PROVIDER_NAME,
+        "provider": "Automatic API Failover",
         "message": "API server is running"
     })
 
@@ -97,15 +164,28 @@ def health():
 
 @app.route("/api/provider-status", methods=["GET"])
 def provider_status():
-    configured = bool(os.environ.get("GAMESKINBO_API_KEY", "").strip())
+    fallbacks = load_fallback_providers()
+    providers = [{
+        "name": GAMESKINBO_NAME,
+        "enabled": True,
+        "configured": bool(os.environ.get("GAMESKINBO_API_KEY", "").strip()),
+        "priority": 1
+    }]
+    for index, item in enumerate(fallbacks, start=2):
+        if not isinstance(item, dict):
+            continue
+        key_env = str(item.get("key_env") or "")
+        providers.append({
+            "name": str(item.get("name") or "Fallback provider"),
+            "enabled": bool(item.get("enabled", True)),
+            "configured": bool(item.get("base_url") and item.get("path") and (not key_env or os.environ.get(key_env, "").strip())),
+            "priority": index
+        })
     return jsonify({
-        "provider": PROVIDER_NAME,
-        "configured": configured,
-        "authentication_required": True,
-        "supported_regions": sorted(SUPPORTED_REGIONS),
-        "free_plan_limit": "50 API calls per month",
-        "free_plan_rate_limit": "5 requests per minute",
-        "message": "API key configured." if configured else "Add GAMESKINBO_API_KEY in Render environment variables."
+        "success": True,
+        "mode": "automatic_failover",
+        "switch_on": ["expired/unauthorized key", "rate limit", "provider server errors", "network failure", "provider route failure"],
+        "providers": providers
     })
 
 
@@ -113,21 +193,21 @@ def provider_status():
 def info():
     uid = request.args.get("uid", "").strip()
     region = request.args.get("region", "BD").strip().upper()
-
-    if not validate_uid(uid):
-        return error_response(uid, region, "Enter a valid UID containing 5 to 15 digits.", 400)
+    if not valid_uid(uid):
+        return error_response(uid, region, "UID must contain 5 to 15 digits.", status=400)
     if region not in SUPPORTED_REGIONS:
-        return error_response(uid, region, "Unsupported region code.", 400)
+        return error_response(uid, region, "Unsupported region code.", status=400)
 
-    payload, error, status = get_player(uid, region)
-    if error:
-        return error_response(uid, region, error, status, payload)
-
+    data, provider, attempts = get_player(uid, region)
+    if data is None:
+        return error_response(uid, region, "All configured providers failed or are unavailable.", attempts)
     return jsonify({
         "success": True,
         "uid": uid,
         "region": region,
-        "data": payload
+        "provider_used": provider,
+        "data": data,
+        "failed_providers": attempts
     })
 
 
@@ -138,41 +218,14 @@ def profile():
 
 @app.route("/api/stats", methods=["GET"])
 def stats():
-    # GamesKinbo's documented player endpoint returns profile and stats together.
-    uid = request.args.get("uid", "").strip()
-    region = request.args.get("region", "BD").strip().upper()
-
-    if not validate_uid(uid):
-        return error_response(uid, region, "Enter a valid UID containing 5 to 15 digits.", 400)
-    if region not in SUPPORTED_REGIONS:
-        return error_response(uid, region, "Unsupported region code.", 400)
-
-    payload, error, status = get_player(uid, region)
-    if error:
-        return error_response(uid, region, error, status, payload)
-
-    return jsonify({
-        "success": True,
-        "uid": uid,
-        "region": region,
-        "data": payload,
-        "note": "GamesKinbo returns profile and statistics in the same response."
-    })
-
-
-@app.route("/api/usage", methods=["GET"])
-def usage():
-    payload, error, status = provider_request("/api/usage")
-    if error:
-        return error_response("", "", error, status, payload)
-    return jsonify({"success": True, "data": payload})
+    return info()
 
 
 @app.route("/api/search", methods=["GET"])
 def search():
     return jsonify({
         "success": False,
-        "message": "GamesKinbo documentation does not currently list a player-search endpoint. Use /api/info with a UID."
+        "message": "Player search is not enabled. Use /api/info with a UID."
     }), 501
 
 
