@@ -60,7 +60,7 @@ def provider_request(path, params=None):
 
 
 def validate_uid(uid):
-    return bool(re.fullmatch(r"\\d{5,15}", uid or ""))
+    return bool(re.fullmatch(r"\d{5,15}", uid or ""))
 
 
 def error_response(uid, region, message, status, provider_response=None):
