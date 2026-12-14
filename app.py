@@ -74,6 +74,59 @@ def gameskinbo_lookup(uid, region):
     return (payload if error is None else None), payload, status
 
 
+def freefirecommunity_lookup(uid, region):
+    key = os.environ.get("BACKUP_API_KEY_2", "").strip()
+    if not key:
+        return None, {"message": "Backup provider 1 API key is not configured."}, 503
+
+    # Free Fire Community groups Bangladesh under the Singapore (sg) region.
+    region_map = {
+        "BD": "sg", "SG": "sg", "ID": "sg", "ME": "sg", "VN": "sg",
+        "TH": "sg", "CIS": "sg", "RU": "sg", "TW": "sg", "PK": "sg",
+        "IND": "ind",
+        "BR": "br", "US": "br", "NA": "br", "SAC": "br"
+    }
+    provider_region = region_map.get(region)
+    if not provider_region:
+        return None, {"message": "Region is not supported by Backup provider 1."}, 400
+
+    query = urlencode({"region": provider_region, "uid": uid})
+    payload, error, status = request_json(
+        "https://developers.freefirecommunity.com/api/v1/info?" + query,
+        {
+            "Accept": "application/json",
+            "x-api-key": key,
+            "User-Agent": "FreeFireUIDChecker/3.2 (+https://free-fire-uid-api.onrender.com)"
+        }
+    )
+    if error is not None:
+        return None, payload, status
+    if not isinstance(payload, dict) or not isinstance(payload.get("basicInfo"), dict):
+        return None, payload if isinstance(payload, dict) else {"message": "Invalid provider response."}, 502
+    return payload, payload, status
+
+
+def upbot_lookup(uid, region):
+    key = os.environ.get("BACKUP_API_KEY_3", "").strip()
+    if not key:
+        return None, {"message": "Backup provider 2 API key is not configured."}, 503
+
+    query = urlencode({"uid": uid, "region": region})
+    payload, error, status = request_json(
+        "https://api.upbot.top/getinfo?" + query,
+        {
+            "Accept": "application/json",
+            "Authorization": "Bearer " + key,
+            "User-Agent": "FreeFireUIDChecker/3.2"
+        }
+    )
+    if error is not None:
+        return None, payload, status
+    if not isinstance(payload, dict) or str(payload.get("status", "")).lower() != "success":
+        return None, payload if isinstance(payload, dict) else {"message": "Invalid provider response."}, 502
+    return payload, payload, status
+
+
 def load_fallback_providers():
     raw = os.environ.get("FALLBACK_PROVIDERS_JSON", "[]")
     try:
@@ -116,6 +169,12 @@ def get_player(uid, region):
     providers = [{
         "name": GAMESKINBO_NAME,
         "lookup": lambda: gameskinbo_lookup(uid, region)
+    }, {
+        "name": "Backup Provider 1",
+        "lookup": lambda: freefirecommunity_lookup(uid, region)
+    }, {
+        "name": "Backup Provider 2",
+        "lookup": lambda: upbot_lookup(uid, region)
     }]
     for item in load_fallback_providers():
         if isinstance(item, dict) and item.get("enabled", True):
@@ -178,8 +237,18 @@ def provider_status():
         "enabled": True,
         "configured": bool(os.environ.get("GAMESKINBO_API_KEY", "").strip()),
         "priority": 1
+    }, {
+        "name": "Backup Provider 1",
+        "enabled": True,
+        "configured": bool(os.environ.get("BACKUP_API_KEY_2", "").strip()),
+        "priority": 2
+    }, {
+        "name": "Backup Provider 2",
+        "enabled": True,
+        "configured": bool(os.environ.get("BACKUP_API_KEY_3", "").strip()),
+        "priority": 3
     }]
-    for index, item in enumerate(fallbacks, start=2):
+    for index, item in enumerate(fallbacks, start=4):
         if not isinstance(item, dict):
             continue
         key_env = str(item.get("key_env") or "")
