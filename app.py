@@ -146,8 +146,6 @@ def valid_uid(uid):
 
 def error_response(uid, region, message, attempts=None, status=502):
     result = {"success": False, "uid": uid, "region": region, "message": message}
-    if attempts:
-        result["provider_attempts"] = attempts
     return jsonify(result), status
 
 
@@ -169,6 +167,11 @@ def health():
 
 @app.route("/api/provider-status", methods=["GET"])
 def provider_status():
+    admin_token = os.environ.get("ADMIN_STATUS_TOKEN", "").strip()
+    supplied_token = request.headers.get("X-Admin-Token", "").strip()
+    if not admin_token or supplied_token != admin_token:
+        return jsonify({"success": False, "message": "Not found."}), 404
+
     fallbacks = load_fallback_providers()
     providers = [{
         "name": GAMESKINBO_NAME,
@@ -210,9 +213,7 @@ def info():
         "success": True,
         "uid": uid,
         "region": region,
-        "provider_used": provider,
-        "data": data,
-        "failed_providers": attempts
+        "data": data
     })
 
 
