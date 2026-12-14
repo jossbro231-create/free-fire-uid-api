@@ -31,8 +31,13 @@ def should_failover(status, payload):
     if status in FAILOVER_HTTP_CODES:
         return True
     if status == 402:
+        # Some providers use 402 for either an invalid UID or a temporary upstream failure.
+        # Only skip failover when the response clearly says the player does not exist.
         message = json.dumps(payload, ensure_ascii=False).lower()
-        return not any(word in message for word in ("invalid uid", "player not found", "uid not found"))
+        definitive_missing_player = any(word in message for word in (
+            "player not found", "uid not found", "no player exists", "account does not exist"
+        ))
+        return not definitive_missing_player
     if status == 404:
         message = json.dumps(payload, ensure_ascii=False).lower()
         return not any(word in message for word in ("player not found", "uid not found", "no player"))
