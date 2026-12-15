@@ -68,7 +68,7 @@ def load_gameskinbo_keys():
 
     numbered = []
     for env_name, value in os.environ.items():
-        match = re.fullmatch(r"GAMESKINBO_API_KEY_(\\d+)", env_name)
+        match = re.fullmatch(r"GAMESKINBO_API_KEY_(\d+)", env_name)
         if match and value.strip():
             numbered.append((int(match.group(1)), value.strip()))
 
