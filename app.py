@@ -58,20 +58,54 @@ def request_json(url, headers):
         return {"message": str(error)[:300]}, "invalid_response", 502
 
 
+def load_gameskinbo_keys():
+    # Keep the original variable for backward compatibility, then load any
+    # numbered keys added later (GAMESKINBO_API_KEY_1, _2, _3, ...).
+    keys = []
+    legacy = os.environ.get("GAMESKINBO_API_KEY", "").strip()
+    if legacy:
+        keys.append(legacy)
+
+    numbered = []
+    for env_name, value in os.environ.items():
+        match = re.fullmatch(r"GAMESKINBO_API_KEY_(\\d+)", env_name)
+        if match and value.strip():
+            numbered.append((int(match.group(1)), value.strip()))
+
+    for _, value in sorted(numbered, key=lambda item: item[0]):
+        if value not in keys:
+            keys.append(value)
+    return keys
+
+
 def gameskinbo_lookup(uid, region):
-    key = os.environ.get("GAMESKINBO_API_KEY", "").strip()
-    if not key:
+    keys = load_gameskinbo_keys()
+    if not keys:
         return None, {"message": "GamesKinbo API key is not configured."}, 503
+
     query = urlencode({"uid": uid, "region": region})
-    payload, error, status = request_json(
-        GAMESKINBO_URL + "/ff-info/get?" + query,
-        {
-            "Accept": "application/json",
-            "x-api-key": key,
-            "User-Agent": "FreeFireUIDChecker/3.1"
-        }
-    )
-    return (payload if error is None else None), payload, status
+    last_payload = {"message": "No usable GamesKinbo API key."}
+    last_status = 503
+
+    for key in keys:
+        payload, error, status = request_json(
+            GAMESKINBO_URL + "/ff-info/get?" + query,
+            {
+                "Accept": "application/json",
+                "x-api-key": key,
+                "User-Agent": "FreeFireUIDChecker/3.3"
+            }
+        )
+        last_payload, last_status = payload, status
+
+        # Move to another configured key only when this key is rejected.
+        # A 429 quota/rate-limit response must not be bypassed by key rotation.
+        if status in (401, 403):
+            continue
+
+        return (payload if error is None else None), payload, status
+
+    return None, last_payload, last_status
 
 
 def freefirecommunity_lookup(uid, region):
